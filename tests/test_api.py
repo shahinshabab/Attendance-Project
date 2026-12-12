@@ -264,3 +264,76 @@ def test_scanner_gets_slot_names_only_when_its_saved_list_is_stale(client):
     client.post('/api/employees', headers=HEADERS, json={'code': 'HVBL00161', 'name': 'Shabab P', 'active': False})
     changed = sync(roster_version=first['version'])['roster']
     assert changed['version'] != first['version'] and changed['people'] == [[1, 'HVBL00161', 'Shabab P', 0]]
+
+
+def sync_command(client):
+    return client.post('/api/device/sync', headers=DEVICE_HEADERS, json={'device_id': 'office-01'}).json().get('command')
+
+
+def report(client, kind, command_id, success, message=''):
+    path = f'/api/device/{kind}/{command_id}/result'
+    return client.post(path, headers=DEVICE_HEADERS, json={'device_id': 'office-01', 'success': success, 'message': message})
+
+
+def test_deleted_slot_is_freed_for_new_staff_and_history_stays_with_old_owner(client):
+    assign(client)  # slot 1 -> E001
+    assert client.post('/api/events', headers=DEVICE_HEADERS, json=event()).status_code == 200
+    client.post('/api/employees', headers=HEADERS, json={'code': 'E002', 'name': 'New Staff'})
+    deletion = client.post('/api/slot-deletions', headers=HEADERS, json={'device_id': 'office-01', 'template_id': 1}).json()
+    assert deletion['status'] == 'pending' and deletion['employee_code'] == 'E001'
+    assert client.post('/api/slot-deletions', headers=HEADERS, json={'device_id': 'office-01', 'template_id': 1}).status_code == 409
+    command = sync_command(client)
+    assert command == {'id': deletion['id'], 'type': 'delete', 'slot': 1}
+    assert client.get('/api/bindings', headers=HEADERS).json() != []  # kept until the scanner confirms
+    assert report(client, 'slot-deletions', command['id'], True, 'Deleted slot 1').json()['status'] == 'deleted'
+    assert client.get('/api/bindings', headers=HEADERS).json() == []
+    assert client.post('/api/enrollments', headers=HEADERS, json={'device_id': 'office-01', 'employee_code': 'E002'}).json()['template_id'] == 1
+    enroll = sync_command(client)
+    assert enroll['type'] == 'enroll' and enroll['slot'] == 1
+    report(client, 'enrollments', enroll['id'], True, 'Enrolled slot 1')
+    assert client.get('/api/bindings', headers=HEADERS).json() == [{'device_id': 'office-01', 'template_id': 1, 'employee_code': 'E002'}]
+    rows = client.get('/api/attendance', headers=HEADERS).json()
+    rows = rows['rows'] if isinstance(rows, dict) else rows
+    assert [r['employee_code'] for r in rows] == ['E001']
+
+
+def test_failed_deletion_keeps_assignment_and_slot_is_not_reused(client):
+    assign(client)
+    client.post('/api/slot-deletions', headers=HEADERS, json={'device_id': 'office-01', 'template_id': 1})
+    command = sync_command(client)
+    assert report(client, 'slot-deletions', command['id'], False, 'Sensor unavailable').json()['status'] == 'failed'
+    assert len(client.get('/api/bindings', headers=HEADERS).json()) == 1
+    client.post('/api/employees', headers=HEADERS, json={'code': 'E002', 'name': 'New Staff'})
+    assert client.post('/api/enrollments', headers=HEADERS, json={'device_id': 'office-01', 'employee_code': 'E002'}).json()['template_id'] == 2
+
+
+def test_deletion_of_slot_being_enrolled_is_refused_and_commands_go_one_at_a_time(client):
+    client.post('/api/employees', headers=HEADERS, json={'code': 'E001', 'name': 'Test Staff'})
+    enrollment = client.post('/api/enrollments', headers=HEADERS, json={'device_id': 'office-01', 'employee_code': 'E001'}).json()
+    assert client.post('/api/slot-deletions', headers=HEADERS, json={'device_id': 'office-01', 'template_id': 1}).status_code == 409
+    client.post('/api/slot-deletions', headers=HEADERS, json={'device_id': 'office-01', 'template_id': 9})
+    assert sync_command(client)['type'] == 'enroll'  # the older command goes first, and is re-sent until reported
+    assert sync_command(client)['id'] == enrollment['id']
+    report(client, 'enrollments', enrollment['id'], True)
+    assert sync_command(client) == {'id': 1, 'type': 'delete', 'slot': 9}
+
+
+def test_database_from_before_slot_deletion_is_migrated(tmp_path):
+    import sqlite3
+    path = tmp_path / 'old.sqlite3'
+    db = sqlite3.connect(path)
+    db.executescript('''
+        CREATE TABLE employees (code TEXT PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL);
+        CREATE TABLE enrollments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL, template_id INTEGER NOT NULL,
+          employee_code TEXT NOT NULL REFERENCES employees(code), status TEXT NOT NULL,
+          message TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+          UNIQUE(device_id, template_id));
+        INSERT INTO employees VALUES ('E001', 'Test Staff', 1);
+        INSERT INTO enrollments VALUES (1, 'office-01', 1, 'E001', 'enrolled', 'ok', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+    ''')
+    db.commit(); db.close()
+    migrated = TestClient(create_app(path, ADMIN, {'office-01': DEVICE}))
+    assert [e['template_id'] for e in migrated.get('/api/enrollments', headers=HEADERS).json()] == [1]
+    schema = sqlite3.connect(path).execute("SELECT sql FROM sqlite_master WHERE name='enrollments'").fetchone()[0]
+    assert 'UNIQUE' not in schema

@@ -24,7 +24,7 @@
 #include "board.h"
 #include "display.h"
 
-constexpr char FIRMWARE_VERSION[] = "0.7.1-dev";
+constexpr char FIRMWARE_VERSION[] = "0.7.2-dev";
 constexpr uint32_t WIFI_ATTEMPT_MS = 20000;   // per network before trying the other one
 constexpr uint32_t OFFICE_RETRY_MS = 300000;  // while on the fallback hotspot, retry office Wi-Fi
 constexpr uint32_t SYNC_INTERVAL_MS = 10000;  // server check-in: Wi-Fi updates and enrollment requests
@@ -290,6 +290,12 @@ void rememberPerson(uint16_t slot, const String &code, const String &name) {
   people.push_back({slot, code, name, true});
   saveRoster();
 }
+// After the server's delete command erased a slot, before the server's updated list arrives.
+void forgetPerson(uint16_t slot) {
+  rosterVersion = "";
+  people.erase(std::remove_if(people.begin(), people.end(), [slot](const Person &p) { return p.slot == slot; }), people.end());
+  saveRoster();
+}
 bool enqueue(uint16_t slot, uint16_t confidence) {
   if (!storageReady) { logMessage("Scan NOT saved: storage not mounted"); return false; }
   if (pending.size() >= MAX_PENDING_EVENTS) { logMessage("Scan NOT saved: queue full"); return false; }
@@ -513,34 +519,72 @@ bool enroll(int slot, const String &who, uint32_t firstWait, String &message) {
   requireRemoval = true;
   return true;
 }
+// Erase one slot on the sensor for the server's delete command; succeeds only if the slot ends up empty.
+bool deleteSlot(int slot, String &message) {
+  if (!sensorReady) { message = "Sensor unavailable"; return false; }
+  if (slot < 1 || slot >= finger.capacity) { message = "Slot " + String(slot) + " is outside the sensor's range"; return false; }
+  uint8_t bitmap[32];
+  auto occupied = [&]() -> int {  // 1 used, 0 empty, -1 index unreadable
+    if (!readIndexPage(slot / 256, bitmap)) return -1;
+    return (bitmap[(slot % 256) / 8] >> (slot % 8)) & 1;
+  };
+  if (occupied() == 0) { message = "Slot " + String(slot) + " was already empty"; return true; }
+  int code = FINGERPRINT_PACKETRECIEVEERR;
+  for (int attempt = 0; attempt < 3 && code != FINGERPRINT_OK; ++attempt) { code = finger.deleteModel(slot); if (code != FINGERPRINT_OK) delay(150); }
+  int after = occupied();
+  if (code == FINGERPRINT_OK && after != 1) { message = "Deleted slot " + String(slot); return true; }
+  message = after == 1 ? "Slot " + String(slot) + " still holds a fingerprint (sensor code 0x" + String(code, HEX) + ")"
+                       : "Delete failed (sensor code 0x" + String(code, HEX) + ")";
+  return false;
+}
 void sendResult() {
   if (!resultId || millis() - lastResult < 3000) return;
   lastResult = millis();
   StaticJsonDocument<384> d;
   d["device_id"] = DEVICE_ID; d["success"] = settings.getBool("res_ok", false); d["message"] = settings.getString("res_msg", "");
   String body, reply; serializeJson(d, body);
-  int code = post("/api/device/enrollments/" + String(resultId) + "/result", body, reply);
+  bool deletion = settings.getString("res_kind", "enroll") == "delete";
+  int code = post(String(deletion ? "/api/device/slot-deletions/" : "/api/device/enrollments/") + String(resultId) + "/result", body, reply);
   // 404/409/422 will never succeed on retry; 401 (key) and 5xx are retried.
   if (code == 200 || code == 404 || code == 409 || code == 422) {
-    logMessage("Enrollment " + String(resultId) + " reported to server (HTTP " + String(code) + ")");
+    logMessage(String(deletion ? "Slot deletion " : "Enrollment ") + String(resultId) + " reported to server (HTTP " + String(code) + ")");
     resultId = 0; settings.putInt("res_id", 0);
   }
 }
+void saveResult(const char *kind, int id, bool ok, const String &message) {
+  // Persist before reporting so a reset or outage cannot lose the outcome of a change already made on the sensor.
+  settings.putString("res_kind", kind); settings.putBool("res_ok", ok); settings.putString("res_msg", message.substring(0, 190));
+  settings.putInt("res_id", id);
+  resultId = id; lastResult = 0;
+  sendResult();
+}
 void runCommand(JsonObject command) {
-  if (String(command["type"] | "") != "enroll") return;
+  String type = command["type"] | "";
   int id = command["id"] | 0, slot = command["slot"] | 0;
+  if (id <= 0) return;
+  if (type == "delete") {
+    // Scans still queued from this slot were taken by its current owner; send them before the slot can change hands.
+    if (!pending.empty()) { logMessage("Slot " + String(slot) + " delete waits until " + String(pending.size()) + " queued scans are sent"); return; }
+    const Person *person = findPerson(slot);
+    String who = "Slot " + String(slot);
+    if (person && person->name.length()) who = person->name;
+    logMessage("Server requested deleting slot " + String(slot) + " (" + who + ")");
+    String message; bool ok = deleteSlot(slot, message);
+    logMessage(message);
+    if (ok) { forgetPerson(slot); show(View::Info, "Slot deleted", who, "Slot " + String(slot) + " is free"); }
+    else show(View::Error, "Delete failed", "Slot " + String(slot), message, 5000);
+    saveResult("delete", id, ok, message);
+    return;
+  }
+  if (type != "enroll") return;
   String code = command["employee_code"] | "", who = command["employee_name"] | "";
   if (!who.length()) who = code;
-  if (id <= 0) return;
   logMessage("Server requested enrollment " + String(id) + " for " + who + " in slot " + String(slot));
   tls.stop();  // the server closes idle connections during a long enrollment
   String message; bool ok = enroll(slot, who, ENROLL_WAIT_MS, message);
   if (ok && slot > 0 && code.length()) rememberPerson(slot, code, who);
   delay(2500);  // keep the outcome readable on the display
-  // Persist before reporting so a reset or outage cannot lose a stored template's result.
-  settings.putBool("res_ok", ok); settings.putString("res_msg", message.substring(0, 190)); settings.putInt("res_id", id);
-  resultId = id; lastResult = 0;
-  sendResult();
+  saveResult("enroll", id, ok, message);
 }
 
 // ---- DS3231 battery clock: keeps UTC through power cuts while offline ----

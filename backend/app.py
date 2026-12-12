@@ -108,6 +108,11 @@ class DeviceReport(BaseModel):
     roster_version: str | None = Field(default=None, max_length=32)
 
 
+class SlotDeletionRequest(BaseModel):
+    device_id: str = Field(min_length=1, max_length=64)
+    template_id: int = Field(ge=1, le=999)
+
+
 class EnrollmentResult(BaseModel):
     device_id: str = Field(min_length=1, max_length=64)
     success: bool
@@ -220,13 +225,32 @@ def create_app(database_path=None, admin_key=None, device_keys=None, live_second
             CREATE TABLE IF NOT EXISTS enrollments (
               id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL, template_id INTEGER NOT NULL,
               employee_code TEXT NOT NULL REFERENCES employees(code), status TEXT NOT NULL,
-              message TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-              UNIQUE(device_id, template_id));
+              message TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS slot_deletions (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL, template_id INTEGER NOT NULL,
+              employee_code TEXT, status TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS admins (
               username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, updated_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sessions (
               token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at TEXT NOT NULL);
         ''')
+        # Databases created before slot deletion allowed one enrollment row per slot; rebuild without that rule.
+        schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='enrollments'").fetchone()[0]
+        if 'UNIQUE(device_id, template_id)' in schema:
+            db.executescript('''
+                BEGIN IMMEDIATE;
+                CREATE TABLE enrollments_rebuilt (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL, template_id INTEGER NOT NULL,
+                  employee_code TEXT NOT NULL REFERENCES employees(code), status TEXT NOT NULL,
+                  message TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                INSERT INTO enrollments_rebuilt SELECT id, device_id, template_id, employee_code, status, message,
+                  created_at, updated_at FROM enrollments;
+                DROP TABLE enrollments;
+                ALTER TABLE enrollments_rebuilt RENAME TO enrollments;
+                COMMIT;
+            ''')
+        db.execute('CREATE INDEX IF NOT EXISTS enrollments_slot ON enrollments(device_id, template_id)')
 
     app = FastAPI(title='Office fingerprint attendance', version='0.1.0')
 
@@ -411,10 +435,17 @@ def create_app(database_path=None, admin_key=None, device_keys=None, live_second
             if db.execute("SELECT 1 FROM enrollments WHERE device_id=? AND status IN ('pending', 'active')",
                           (request.device_id,)).fetchone():
                 raise HTTPException(409, 'This scanner already has an enrollment waiting; finish or cancel it first')
-            # Never reuse a slot that was ever bound or attempted, so history cannot move between staff.
+            # A slot is reused only after the scanner confirmed deleting it. Otherwise never reuse a slot that was
+            # ever bound or attempted: a cancelled enrollment may still have stored a finger there.
+            freed = free_slot(db, request.device_id)
+            if freed:
+                cursor = db.execute("INSERT INTO enrollments (device_id, template_id, employee_code, status, created_at, updated_at) "
+                                    "VALUES (?, ?, ?, 'pending', ?, ?)", (request.device_id, freed, request.employee_code, now, now))
+                return enrollment_rows(db, 'WHERE n.id=?', (cursor.lastrowid,))[0]
             used = db.execute('''SELECT MAX(t) FROM (SELECT template_id t FROM bindings WHERE device_id=?
-                                 UNION ALL SELECT template_id FROM enrollments WHERE device_id=?)''',
-                              (request.device_id, request.device_id)).fetchone()[0] or 0
+                                 UNION ALL SELECT template_id FROM enrollments WHERE device_id=?
+                                 UNION ALL SELECT template_id FROM slot_deletions WHERE device_id=?)''',
+                              (request.device_id,) * 3).fetchone()[0] or 0
             if used >= 999:
                 raise HTTPException(409, 'No unused sensor slots remain on this scanner')
             cursor = db.execute("INSERT INTO enrollments (device_id, template_id, employee_code, status, created_at, updated_at) "
@@ -430,6 +461,67 @@ def create_app(database_path=None, admin_key=None, device_keys=None, live_second
             if not changed:
                 raise HTTPException(409, 'This enrollment has already finished')
             return enrollment_rows(db, 'WHERE n.id=?', (enrollment_id,))[0]
+
+    def free_slot(db, device_id):
+        """Lowest slot the scanner confirmed empty after a deletion, with no binding and no enrollment since
+        except failed ones (a failed enrollment stores nothing; a cancelled one might have)."""
+        row = db.execute('''SELECT d.template_id FROM slot_deletions d
+            WHERE d.device_id=? AND d.status='deleted'
+              AND d.id=(SELECT MAX(x.id) FROM slot_deletions x WHERE x.device_id=d.device_id AND x.template_id=d.template_id)
+              AND NOT EXISTS (SELECT 1 FROM bindings b WHERE b.device_id=d.device_id AND b.template_id=d.template_id)
+              AND NOT EXISTS (SELECT 1 FROM enrollments n WHERE n.device_id=d.device_id AND n.template_id=d.template_id
+                              AND n.created_at > d.updated_at AND n.status != 'failed')
+            ORDER BY d.template_id LIMIT 1''', (device_id,)).fetchone()
+        return row[0] if row else None
+
+    def deletion_rows(db, where='', params=(), limit=50):
+        return [dict(r) for r in db.execute(f'''SELECT d.*, p.name FROM slot_deletions d
+            LEFT JOIN employees p ON p.code=d.employee_code {where} ORDER BY d.id DESC LIMIT ?''', (*params, limit))]
+
+    @app.get('/api/slot-deletions', dependencies=[Depends(require_admin)])
+    def slot_deletions():
+        with connection() as db:
+            return deletion_rows(db)
+
+    @app.post('/api/slot-deletions', dependencies=[Depends(require_admin)])
+    def request_slot_deletion(request: SlotDeletionRequest):
+        """Ask a scanner to erase one fingerprint slot. The slot's assignment is removed, and the slot becomes free
+        for a new enrollment, only after the scanner confirms the sensor no longer holds it."""
+        known_device(request.device_id)
+        now = datetime.now(timezone.utc).isoformat()
+        with connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT 1 FROM slot_deletions WHERE device_id=? AND template_id=? AND status IN ('pending', 'active')",
+                          (request.device_id, request.template_id)).fetchone():
+                raise HTTPException(409, 'This slot already has a deletion waiting for the scanner')
+            if db.execute("SELECT 1 FROM enrollments WHERE device_id=? AND template_id=? AND status IN ('pending', 'active')",
+                          (request.device_id, request.template_id)).fetchone():
+                raise HTTPException(409, 'This slot has an enrollment in progress; finish or cancel it first')
+            owner = db.execute('SELECT employee_code FROM bindings WHERE device_id=? AND template_id=?',
+                               (request.device_id, request.template_id)).fetchone()
+            cursor = db.execute("INSERT INTO slot_deletions (device_id, template_id, employee_code, status, created_at, updated_at) "
+                                "VALUES (?, ?, ?, 'pending', ?, ?)",
+                                (request.device_id, request.template_id, owner[0] if owner else None, now, now))
+            return deletion_rows(db, 'WHERE d.id=?', (cursor.lastrowid,))[0]
+
+    @app.post('/api/device/slot-deletions/{deletion_id}/result')
+    def slot_deletion_result(deletion_id: int, result: EnrollmentResult, x_api_key: str = Header(default='')):
+        require_device(result.device_id, x_api_key)
+        now = datetime.now(timezone.utc).isoformat()
+        with connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM slot_deletions WHERE id=? AND device_id=?', (deletion_id, result.device_id)).fetchone()
+            if not row:
+                raise HTTPException(404, 'Unknown slot deletion for this device')
+            if row['status'] != 'active':
+                return {'id': deletion_id, 'status': row['status']}  # repeated report after a lost reply
+            status = 'deleted' if result.success else 'failed'
+            if result.success:
+                # Past scans keep the employee they were recorded with; only the assignment for new scans goes.
+                db.execute('DELETE FROM bindings WHERE device_id=? AND template_id=?', (row['device_id'], row['template_id']))
+            db.execute('UPDATE slot_deletions SET status=?, message=?, updated_at=? WHERE id=?',
+                       (status, result.message, now, deletion_id))
+        return {'id': deletion_id, 'status': status}
 
     def roster(db, device_id):
         """Who is in each slot of this scanner, so it can show names offline; the version changes with the list."""
@@ -460,7 +552,13 @@ def create_app(database_path=None, admin_key=None, device_keys=None, live_second
             command = db.execute('''SELECT n.id, n.template_id, n.employee_code, p.name FROM enrollments n
                 JOIN employees p ON p.code=n.employee_code WHERE n.device_id=? AND n.status IN ('pending', 'active')
                 ORDER BY n.id LIMIT 1''', (report.device_id,)).fetchone()
-            if command:
+            deletion = db.execute("SELECT id, template_id, created_at FROM slot_deletions WHERE device_id=? "
+                                  "AND status IN ('pending', 'active') ORDER BY id LIMIT 1", (report.device_id,)).fetchone()
+            if deletion and (not command or deletion['created_at'] <= db.execute(
+                    'SELECT created_at FROM enrollments WHERE id=?', (command['id'],)).fetchone()[0]):
+                db.execute("UPDATE slot_deletions SET status='active', updated_at=? WHERE id=?", (now.isoformat(), deletion['id']))
+                reply['command'] = {'id': deletion['id'], 'type': 'delete', 'slot': deletion['template_id']}
+            elif command:
                 db.execute("UPDATE enrollments SET status='active', updated_at=? WHERE id=?", (now.isoformat(), command['id']))
                 reply['command'] = {'id': command['id'], 'type': 'enroll', 'slot': command['template_id'],
                                     'employee_code': command['employee_code'], 'employee_name': command['name']}

@@ -60,7 +60,18 @@ The scanner calls `POST /api/device/sync` about every 10 seconds with its status
  "command": {"id": 7, "type": "enroll", "slot": 2, "employee_code": "EMP001", "employee_name": "Shabab"}}
 ```
 
-Scanners that keep a staff list send `roster_version`; while it differs from the server's, the reply also has `"roster": {"version": "…", "people": [[slot, "HVBL00161", "Shabab", 1], …]}` (slot, employee code, name, active). The scanner saves it in flash as `/roster.json`, so a match shows the name and code even without internet, and adds a newly enrolled person immediately. `wifi` is sent only while the scanner's applied version differs. It saves it to flash and reconnects. Enrollment status goes `pending` → `active` (sent to the scanner; re-sent after a reboot until a result arrives) → `enrolled` / `failed` / `cancelled`. Slots are allocated above every slot ever bound or attempted on that scanner, so a slot is never reused for a different person. The scanner stores its result in flash before reporting it, and does not take new work until the server has received it.
+Scanners that keep a staff list send `roster_version`; while it differs from the server's, the reply also has `"roster": {"version": "…", "people": [[slot, "HVBL00161", "Shabab", 1], …]}` (slot, employee code, name, active). The scanner saves it in flash as `/roster.json`, so a match shows the name and code even without internet, and adds a newly enrolled person immediately. `wifi` is sent only while the scanner's applied version differs. It saves it to flash and reconnects. Enrollment status goes `pending` → `active` (sent to the scanner; re-sent after a reboot until a result arrives) → `enrolled` / `failed` / `cancelled`. A new enrollment takes the lowest slot freed by a confirmed deletion (see below); otherwise a slot above every slot ever bound or attempted on that scanner, so a slot never changes hands without being erased first. The scanner stores its result in flash before reporting it, and does not take new work until the server has received it.
+
+## Deleting a fingerprint slot
+
+Admin endpoints (session or `X-API-Key` admin):
+
+- `POST /api/slot-deletions` with `{"device_id": "office-01", "template_id": 9}` asks that scanner to erase slot 9. Refused (409) while that slot has an enrollment in progress or already has a deletion waiting. The reply is the deletion row (`id`, `template_id`, `employee_code` of the current owner or null, `status`, `message`, `name`).
+- `GET /api/slot-deletions` lists recent deletions, newest first. `status` goes `pending` → `active` (sent to the scanner) → `deleted` or `failed`.
+
+Scanner side: the sync reply carries `"command": {"id": 3, "type": "delete", "slot": 9}`, one command at a time, oldest first across enrollments and deletions. The scanner first sends every queued scan (scans waiting from that slot belong to its current owner), erases the slot, checks the sensor's index shows it empty, removes the person from its saved staff list, and reports to `POST /api/device/slot-deletions/{id}/result` with `{"device_id", "success", "message"}`. The result is saved in flash first and retried until the server answers.
+
+Only a confirmed deletion removes the slot's assignment and frees the slot: the next enrollment on that scanner takes the lowest freed slot before any never-used one. Past attendance keeps the employee recorded when each scan arrived, so reusing a slot never moves history to the new person. A failed deletion leaves the assignment and the slot as they were.
 
 ## USB protocol
 
