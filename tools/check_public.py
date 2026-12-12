@@ -11,7 +11,7 @@ from backend.app import load_env
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--url', default='https://attendance.shahinanalytics.com')
+    parser.add_argument('--url', default='https://attendance.shahinshabab.com')
     args = parser.parse_args()
     origin = args.url.rstrip('/')
     if not origin.startswith('https://'):

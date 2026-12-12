@@ -6,7 +6,7 @@ The ESP32 is the implemented board. A standard Raspberry Pi Pico has no built-in
 
 ## Your deployed server
 
-The dashboard/API is live at **https://attendance.shahinanalytics.com**, deployed through SSH alias `Attendance-Server`. Enter this computer's `ADMIN_API_KEY` value from `.env` in the dashboard. HTTPS, authentication, and automatic service startup have been checked. See [server details](docs/SERVER.md).
+The dashboard/API is live at **https://attendance.shahinshabab.com**, on a Raspberry Pi behind a Cloudflare Tunnel. Enter this computer's `ADMIN_API_KEY` value from `.env` in the dashboard. HTTPS, authentication, and automatic service startup have been checked. See [server details](docs/SERVER.md).
 
 The board runs in **Wi-Fi mode** and talks to that server directly (see Connection modes below). The office Wi-Fi and fingerprint enrollment are both managed from the dashboard.
 
@@ -61,7 +61,7 @@ The USB connection on COM3 was verified and attendance firmware was uploaded aft
 
 Use the same device ID and device key on this computer and the remote server. The bridge never uses the admin key and validates normal HTTPS certificates.
 
-**Standalone Wi-Fi to server (current setup):** the scanner connects straight to https://attendance.shahinanalytics.com without this computer. Office Wi-Fi is entered in the dashboard (Scanner & Wi-Fi). If it stops working, turn on a phone hotspot with the fallback name/password built into the firmware; the scanner connects through it, picks up the new office Wi-Fi from the dashboard, and switches back. No firmware change is needed. Enroll staff from the dashboard (Enroll a fingerprint): the scanner shows their name and the slot is assigned automatically. USB stays available for maintenance commands. Do not run the USB attendance bridge for a Wi-Fi board. See [server setup](docs/SERVER.md) and [operations](docs/OPERATIONS.md).
+**Standalone Wi-Fi to server (current setup):** the scanner connects straight to https://attendance.shahinshabab.com without this computer. Office Wi-Fi is entered in the dashboard (Scanner & Wi-Fi). If it stops working, turn on a phone hotspot with the fallback name/password built into the firmware; the scanner connects through it, picks up the new office Wi-Fi from the dashboard, and switches back. No firmware change is needed. Enroll staff from the dashboard (Enroll a fingerprint): the scanner shows their name and the slot is assigned automatically. USB stays available for maintenance commands. Do not run the USB attendance bridge for a Wi-Fi board. See [server setup](docs/SERVER.md) and [operations](docs/OPERATIONS.md).
 
 ## Project layout
 

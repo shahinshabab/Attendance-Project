@@ -10,7 +10,7 @@ from backend.app import load_env
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--server', default='https://attendance.shahinanalytics.com')
+    parser.add_argument('--server', default='https://attendance.shahinshabab.com')
     parser.add_argument('--code', required=True)
     parser.add_argument('--name')
     parser.add_argument('--device', default='office-01')

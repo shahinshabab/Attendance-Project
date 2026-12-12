@@ -13,8 +13,11 @@ from backend.app import load_env
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / 'firmware/include/config.h'
-# Let's Encrypt (current issuer) plus ZeroSSL's roots, which Caddy uses if Let's Encrypt is unavailable.
-ROOT_LABELS = ('ISRG Root X1', 'ISRG Root X2', 'USERTrust RSA Certification Authority', 'USERTrust ECC Certification Authority')
+# The server sits behind Cloudflare, whose edge certificate is Let's Encrypt today (ISRG roots) but can move to
+# Google Trust Services or SSL.com at a renewal; trusting all three keeps the scanner syncing through a change.
+# USERTrust (ZeroSSL) stays for a direct Caddy deployment.
+ROOT_LABELS = ('ISRG Root X1', 'ISRG Root X2', 'GTS Root R1', 'GTS Root R4', 'SSL.com TLS RSA Root CA 2022',
+               'SSL.com TLS ECC Root CA 2022', 'USERTrust RSA Certification Authority', 'USERTrust ECC Certification Authority')
 
 
 def root_certificates():
@@ -39,7 +42,7 @@ def existing(text, name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--server', default='https://attendance.shahinanalytics.com')
+    parser.add_argument('--server', default='https://attendance.shahinshabab.com')
     parser.add_argument('--device', default='office-01')
     parser.add_argument('--fallback-ssid', help='Defaults to the current value, else Attendance-Setup')
     parser.add_argument('--fallback-password', help='Defaults to the current value, else a generated one')

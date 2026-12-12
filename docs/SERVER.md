@@ -1,8 +1,8 @@
 # Server connection and deployment
 
-The app is deployed at **https://attendance.shahinanalytics.com** on the Ubuntu 24.04 server reached through SSH alias `Attendance-Server`. The deployment and key transfer were explicitly approved. The app runs as `attendance.service`, behind Caddy HTTPS, with automatic startup enabled. See [the deployment record](DEPLOYMENT-PLAN.md). Both USB forwarding and direct ESP32 Wi-Fi can target the same API.
+The app runs at **https://attendance.shahinshabab.com** on a Raspberry Pi 5, in the Incus container `instance-1gb-a`, published through a Cloudflare Tunnel (Cloudflare provides HTTPS; no inbound ports are opened). The Pi is reached on the local network as `pi-server.local` (SSH user `shabab`). The earlier deployment at `attendance.shahinanalytics.com` (AWS Lightsail, SSH alias `Attendance-Server`, Caddy) is retired; [the deployment record](DEPLOYMENT-PLAN.md) describes that setup, and `tools/deploy.py` still targets it. Both USB forwarding and direct ESP32 Wi-Fi can target the same API.
 
-Open the public dashboard and use the `ADMIN_API_KEY` value in this computer's ignored `.env` file. Never use that admin key in the firmware. For the USB bridge, use `scripts/device.ps1 bridge -Port COM3 -Server https://attendance.shahinanalytics.com` after the hardware is wired and firmware uploaded.
+Open the public dashboard and use the `ADMIN_API_KEY` value in this computer's ignored `.env` file. Never use that admin key in the firmware. For the USB bridge, use `scripts/device.ps1 bridge -Port COM3 -Server https://attendance.shahinshabab.com` after the hardware is wired and firmware uploaded.
 
 Useful server checks:
 
@@ -37,7 +37,7 @@ SQLite records staff, slot bindings, and accepted scan metadata. Fingerprint ima
 Generate the ignored `firmware/include/config.h` instead of editing it by hand:
 
 ```powershell
-.\.venv\Scripts\python.exe -m tools.firmware_config --server https://attendance.shahinanalytics.com --show-fallback
+.\.venv\Scripts\python.exe -m tools.firmware_config --server https://attendance.shahinshabab.com --show-fallback
 .\scripts\device.ps1 build
 .\scripts\device.ps1 upload -Port COM3
 ```
