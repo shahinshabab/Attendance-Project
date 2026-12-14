@@ -337,3 +337,26 @@ def test_database_from_before_slot_deletion_is_migrated(tmp_path):
     assert [e['template_id'] for e in migrated.get('/api/enrollments', headers=HEADERS).json()] == [1]
     schema = sqlite3.connect(path).execute("SELECT sql FROM sqlite_master WHERE name='enrollments'").fetchone()[0]
     assert 'UNIQUE' not in schema
+
+
+def test_missed_punch_joins_the_days_in_out_order_and_can_be_removed(client):
+    assign(client)
+    scan = event(event_id='auto-1800', action=None, occurred_at='2026-11-03T12:30:00Z')  # 18:00 IST, only real scan
+    assert client.post('/api/events', headers=DEVICE_HEADERS, json=scan).json()['status'] == 'recorded'
+    actions = lambda: {r['event_id']: r['action'] for r in client.get('/api/attendance?day=2026-11-03', headers=HEADERS).json()}
+    assert actions() == {'auto-1800': 'IN'}  # forgot to punch in: the evening scan looks like IN
+    body = {'employee_code': 'E001', 'day': '2026-11-03', 'time': '09:05', 'reason': 'Forgot to scan in'}
+    assert client.post('/api/manual-punches', json=body).status_code == 401
+    added = client.post('/api/manual-punches', headers=HEADERS, json=body)
+    assert added.status_code == 200, added.text
+    row = added.json()
+    assert row['action'] == 'IN' and row['local_time'].startswith('2026-11-03T09:05')
+    assert row['manual_reason'] == 'Forgot to scan in' and row['manual_by'] == 'API key'
+    assert actions() == {row['event_id']: 'IN', 'auto-1800': 'OUT'}
+    assert 'Forgot to scan in' in client.get('/api/export.csv?day=2026-11-03', headers=HEADERS).text
+    assert client.post('/api/manual-punches', headers=HEADERS, json={**body, 'employee_code': 'NOPE'}).status_code == 404
+    assert client.post('/api/manual-punches', headers=HEADERS, json={**body, 'reason': '  '}).status_code == 422
+    assert client.post('/api/manual-punches', headers=HEADERS, json={**body, 'day': '2999-01-01'}).status_code == 422
+    assert client.delete('/api/manual-punches/auto-1800', headers=HEADERS).status_code == 404  # scanner scans stay
+    assert client.delete('/api/manual-punches/' + row['event_id'], headers=HEADERS).status_code == 200
+    assert actions() == {'auto-1800': 'IN'}

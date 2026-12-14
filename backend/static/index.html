@@ -215,13 +215,23 @@ tr.new td{animation:arrive 2.5s ease-out}
           <span class="muted" id="report-count"></span>
         </div>
       </div>
+      <form class="card" id="manual-form">
+        <div class="card-head"><h2>Add a missed punch</h2><p class="muted">For someone who forgot to scan. It joins that day's scans in time order, so IN/OUT is worked out as if they had scanned.</p></div>
+        <div class="form-row">
+          <label>Staff member<select name="employee_code" id="manual-staff" required></select></label>
+          <label style="flex:0 1 170px">Date<input name="day" type="date" required></label>
+          <label style="flex:0 1 130px">Time<input name="time" type="time" required></label>
+          <label style="flex:2 1 220px">Reason<input name="reason" required minlength="3" maxlength="200" placeholder="Forgot to scan in the morning"></label>
+          <button>Add punch</button>
+        </div>
+      </form>
       <div class="card">
         <div class="card-head"><h2>Daily summary</h2></div>
         <div class="table-wrap"><table><thead><tr><th>Staff</th><th>First IN</th><th>Last OUT</th><th>Scans</th></tr></thead><tbody id="summary-rows"></tbody></table></div>
       </div>
       <div class="card">
         <div class="card-head"><h2>All scans</h2><p class="muted">"Received only" means the scanner had no clock; the time shown is when the server received it.</p></div>
-        <div class="table-wrap"><table><thead><tr><th>Office time</th><th>Staff</th><th>Action</th><th>Scanner / slot</th><th>Time source</th></tr></thead><tbody id="report-rows"></tbody></table></div>
+        <div class="table-wrap"><table><thead><tr><th>Office time</th><th>Staff</th><th>Action</th><th>Scanner / slot</th><th>Time source</th><th></th></tr></thead><tbody id="report-rows"></tbody></table></div>
       </div>
     </section>
 
@@ -307,6 +317,7 @@ async function start() {
   $('#who').textContent = me.username || 'API key'; $('#account-username').value = me.username || '';
   $('#login-view').hidden = true; $('#app-view').hidden = false;
   if (!$('#report-day').value) $('#report-day').value = me.office_date;
+  if (!$('#manual-form').day.value) $('#manual-form').day.value = me.office_date;
   await Promise.all([loadStaff(), loadDevices(), loadJobs(), loadToday()]);
   connectLive(me.last_seq);
   show(location.hash.slice(1) in TITLES ? location.hash.slice(1) : state.page);
@@ -357,7 +368,7 @@ function renderLive(highlight) {
   for (const r of [...state.today].reverse()) {
     body.append(el('tr', {class: r.event_id === highlight ? 'new' : ''},
       el('td', {class: 'mono', text: clock(r.local_time)}), el('td', {text: staffLabel(r)}),
-      el('td', {}, actionBadge(r.action)), el('td', {class: 'num', text: r.template_id})));
+      el('td', {}, actionBadge(r.action)), el('td', {class: 'num', text: r.manual_reason ? 'Manual' : r.template_id})));
   }
   $('#live-empty').hidden = state.today.length > 0;
   const last = new Map();
@@ -431,6 +442,7 @@ async function loadStaff() {
   $('#staff-count').textContent = `${state.staff.filter(s => s.active).length} active`;
   $('#stat-enrolled').textContent = state.staff.filter(s => s.active && counts[s.code]).length;
   options($('#enroll-staff'), state.staff.filter(s => s.active).map(s => [s.code, `${s.name} (${s.code})`]));
+  options($('#manual-staff'), state.staff.map(s => [s.code, `${s.name} (${s.code})` + (s.active ? '' : ' · inactive')]));
 }
 function editStaff(s) {
   const f = $('#staff-form'); f.code.value = s.code; f.name.value = s.name; f.active.checked = !!s.active; f.code.readOnly = true;
@@ -480,8 +492,9 @@ async function loadReport() {
     $('#report-count').textContent = `${rows.length} scans`;
     $('#report-rows').replaceChildren(...rows.map(r => el('tr', {},
       el('td', {class: 'mono', text: r.local_time.replace('T', ' ').slice(0, 19)}), el('td', {text: staffLabel(r) + (r.name && !r.active ? ' · inactive' : '')}),
-      el('td', {}, actionBadge(r.action)), el('td', {text: `${r.device_id} / ${r.template_id}`}),
-      el('td', {class: 'muted', text: r.time_source === 'device' ? 'Scanner clock' : 'Received only'}))));
+      el('td', {}, actionBadge(r.action)), el('td', {text: r.manual_reason ? 'Added by ' + r.manual_by : `${r.device_id} / ${r.template_id}`}),
+      el('td', {class: 'muted', text: r.manual_reason ? 'Missed punch: ' + r.manual_reason : r.time_source === 'device' ? 'Scanner clock' : 'Received only'}),
+      el('td', {}, r.manual_reason ? el('button', {class: 'danger small', text: 'Remove', onclick: () => removeManual(r)}) : null))));
     const people = new Map();
     for (const r of [...rows].reverse()) {
       const key = r.employee_code || 'slot ' + r.template_id;
@@ -493,6 +506,20 @@ async function loadReport() {
       el('td', {text: p.label}), el('td', {class: 'mono', text: p.firstIn || '—'}), el('td', {class: 'mono', text: p.lastOut || '—'}), el('td', {class: 'num', text: p.count}))));
   } catch (err) { toast(err.message, true); }
 }
+async function removeManual(r) {
+  if (!confirm(`Remove the missed punch for ${staffLabel(r)} at ${r.local_time.replace('T', ' ').slice(0, 16)}?`)) return;
+  try { await api('/api/manual-punches/' + encodeURIComponent(r.event_id), {method: 'DELETE'}); toast('Missed punch removed.'); await Promise.all([loadReport(), loadToday()]); }
+  catch (err) { toast(err.message, true); }
+}
+$('#manual-form').onsubmit = async e => {
+  e.preventDefault(); const f = e.target;
+  try {
+    const r = await json('/api/manual-punches', {method: 'POST', body: {employee_code: f.employee_code.value, day: f.day.value, time: f.time.value, reason: f.reason.value}});
+    toast(`Added ${r.action} for ${staffLabel(r)} at ${clock(r.local_time).slice(0, 5)}.`);
+    f.reason.value = ''; f.time.value = ''; $('#report-day').value = f.day.value;
+    await Promise.all([loadReport(), loadToday()]);
+  } catch (err) { toast(err.message, true); }
+};
 $('#report-load').onclick = loadReport;
 $('#report-day').onchange = loadReport;
 $('#report-export').onclick = async () => {

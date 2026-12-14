@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -106,6 +106,21 @@ class DeviceReport(BaseModel):
     uptime_ms: int = Field(default=0, ge=0)
     # Version of the scanner's saved slot -> staff list; None = firmware that does not keep one.
     roster_version: str | None = Field(default=None, max_length=32)
+
+
+class ManualPunch(BaseModel):
+    employee_code: str = Field(min_length=1, max_length=40)
+    day: date
+    time: str = Field(pattern=r'^([01]\d|2[0-3]):[0-5]\d$')
+    reason: str = Field(min_length=3, max_length=200)
+
+    @field_validator('reason')
+    @classmethod
+    def reason_text(cls, value):
+        value = value.strip()
+        if len(value) < 3:
+            raise ValueError('Give a reason of at least 3 characters')
+        return value
 
 
 class SlotDeletionRequest(BaseModel):
@@ -230,6 +245,8 @@ def create_app(database_path=None, admin_key=None, device_keys=None, live_second
               id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL, template_id INTEGER NOT NULL,
               employee_code TEXT, status TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS manual_punches (
+              event_id TEXT PRIMARY KEY, reason TEXT NOT NULL, added_by TEXT NOT NULL, created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS admins (
               username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, updated_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sessions (
@@ -613,8 +630,9 @@ def create_app(database_path=None, admin_key=None, device_keys=None, live_second
         return {'event_id': event.event_id, 'status': 'recorded' if binding else 'unmapped'}
 
     ROW_SQL = '''SELECT e.rowid AS seq, e.event_id, e.device_id, e.template_id, e.employee_code,
-        p.name, p.active, e.action, e.occurred_at, e.received_at, e.confidence
-        FROM events e LEFT JOIN employees p ON p.code=e.employee_code'''
+        p.name, p.active, e.action, e.occurred_at, e.received_at, e.confidence, m.reason AS manual_reason,
+        m.added_by AS manual_by
+        FROM events e LEFT JOIN employees p ON p.code=e.employee_code LEFT JOIN manual_punches m ON m.event_id=e.event_id'''
 
     def scan_time(row):
         return datetime.fromisoformat(row['occurred_at'] or row['received_at']).astimezone(office_zone)
@@ -669,7 +687,7 @@ def create_app(database_path=None, admin_key=None, device_keys=None, live_second
     @app.get('/api/export.csv', dependencies=[Depends(require_admin)])
     def export(day: str | None = None):
         rows = records(day, 100000)
-        fields = ['event_id', 'employee_code', 'name', 'active', 'action', 'local_time', 'time_source', 'device_id', 'template_id', 'occurred_at', 'received_at', 'confidence']
+        fields = ['event_id', 'employee_code', 'name', 'active', 'action', 'local_time', 'time_source', 'device_id', 'template_id', 'occurred_at', 'received_at', 'confidence', 'manual_reason', 'manual_by']
         stream = io.StringIO(newline='')
         writer = csv.DictWriter(stream, fieldnames=fields, extrasaction='ignore')
         writer.writeheader()
@@ -677,6 +695,39 @@ def create_app(database_path=None, admin_key=None, device_keys=None, live_second
             # Spreadsheet formula injection protection for employee names/codes.
             writer.writerow({k: ("'" + v if isinstance(v, str) and v.startswith(('=', '+', '-', '@', '\t', '\r')) else v) for k, v in row.items()})
         return Response(stream.getvalue(), media_type='text/csv', headers={'Content-Disposition': 'attachment; filename="attendance.csv"'})
+
+    @app.post('/api/manual-punches')
+    def add_manual_punch(punch: ManualPunch, who=Depends(require_admin)):
+        """A scan the person forgot, added by an admin with a reason. It is stored as a normal scan without an
+        action, so it takes its place in that day's IN/OUT order like any scanner scan."""
+        local = datetime.combine(punch.day, datetime.strptime(punch.time, '%H:%M').time(), tzinfo=office_zone)
+        now = datetime.now(timezone.utc)
+        if (local - now).total_seconds() > 300:
+            raise HTTPException(422, 'A missed punch cannot be in the future')
+        event_id = 'manual-' + secrets.token_hex(12)
+        occurred = local.astimezone(timezone.utc).isoformat()
+        payload_hash = hashlib.sha256(json.dumps([event_id, punch.employee_code, occurred, punch.reason]).encode()).hexdigest()
+        with connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM employees WHERE code=?', (punch.employee_code,)).fetchone():
+                raise HTTPException(404, 'Unknown staff code')
+            db.execute('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                       (event_id, 'manual', 0, punch.employee_code, 'AUTO', occurred, now.isoformat(), 0, 0, payload_hash))
+            db.execute('INSERT INTO manual_punches VALUES (?, ?, ?, ?)',
+                       (event_id, punch.reason, who['username'] or 'API key', now.isoformat()))
+            actions = derived_actions(db)
+            return present(db.execute(ROW_SQL + ' WHERE e.event_id=?', (event_id,)).fetchone(), actions)[0]
+
+    @app.delete('/api/manual-punches/{event_id}', dependencies=[Depends(require_admin)])
+    def remove_manual_punch(event_id: str):
+        """Undo a missed punch added by mistake. Scanner scans cannot be removed."""
+        with connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM manual_punches WHERE event_id=?', (event_id,)).fetchone():
+                raise HTTPException(404, 'Only a manually added punch can be removed')
+            db.execute('DELETE FROM manual_punches WHERE event_id=?', (event_id,))
+            db.execute('DELETE FROM events WHERE event_id=?', (event_id,))
+        return {'event_id': event_id, 'status': 'removed'}
 
     def rows_after(seq):
         with connection() as db:
